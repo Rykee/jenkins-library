@@ -6,12 +6,22 @@ import (
 	"path"
 	"path/filepath"
 
+	"github.com/SAP/jenkins-library/pkg/command"
+	"github.com/SAP/jenkins-library/pkg/docker"
+	piperhttp "github.com/SAP/jenkins-library/pkg/http"
 	"github.com/SAP/jenkins-library/pkg/kubernetes"
 	"github.com/SAP/jenkins-library/pkg/log"
 	"github.com/SAP/jenkins-library/pkg/piperenv"
+	"github.com/SAP/jenkins-library/pkg/piperutils"
+	"github.com/SAP/jenkins-library/pkg/syft"
 	"github.com/SAP/jenkins-library/pkg/telemetry"
 	"github.com/SAP/jenkins-library/pkg/versioning"
+	"github.com/moby/buildkit/util/purl"
 )
+
+// helmDockerConfigDir is the directory syft uses to authenticate against the
+// container registry when scanning referenced images.
+const helmDockerConfigDir = "/root/.docker"
 
 func helmExecute(config helmExecuteOptions, telemetryData *telemetry.CustomData, commonPipelineEnvironment *helmExecuteCommonPipelineEnvironment) {
 	helmConfig := kubernetes.HelmExecuteOptions{
@@ -73,13 +83,21 @@ func helmExecute(config helmExecuteOptions, telemetryData *telemetry.CustomData,
 
 	helmExecutor := kubernetes.NewHelmExecutor(helmConfig, utils, GeneralConfig.Verbose, log.Writer())
 
+	// dependencies required for SBOM generation (syft): a command runner to
+	// execute the syft binary, an http client to download it, and file utils.
+	execRunner := &command.Command{}
+	execRunner.Stdout(log.Writer())
+	execRunner.Stderr(log.Writer())
+	httpClient := &piperhttp.Client{}
+	fileUtils := &piperutils.Files{}
+
 	// error situations should stop execution through log.Entry().Fatal() call which leads to an os.Exit(1) in the end
-	if err := runHelmExecute(config, helmExecutor, utils, commonPipelineEnvironment); err != nil {
+	if err := runHelmExecute(config, helmExecutor, utils, commonPipelineEnvironment, execRunner, fileUtils, httpClient); err != nil {
 		log.Entry().WithError(err).Fatalf("step execution failed: %v", err)
 	}
 }
 
-func runHelmExecute(config helmExecuteOptions, helmExecutor kubernetes.HelmExecutor, utils fileHandler, commonPipelineEnvironment *helmExecuteCommonPipelineEnvironment) error {
+func runHelmExecute(config helmExecuteOptions, helmExecutor kubernetes.HelmExecutor, utils fileHandler, commonPipelineEnvironment *helmExecuteCommonPipelineEnvironment, execRunner command.ExecRunner, fileUtils piperutils.FileUtils, httpClient piperhttp.Sender) error {
 	if config.RenderValuesTemplate {
 		err := parseAndRenderCPETemplate(config, GeneralConfig.EnvRootPath, utils)
 		if err != nil {
@@ -117,8 +135,13 @@ func runHelmExecute(config helmExecuteOptions, helmExecutor kubernetes.HelmExecu
 			return fmt.Errorf("failed to execute helm publish: %v", err)
 		}
 		commonPipelineEnvironment.custom.helmChartURL = targetURL
+		if config.CreateBOM {
+			if err := generateContainerSBOMs(config, commonPipelineEnvironment, execRunner, fileUtils, httpClient); err != nil {
+				log.Entry().Warnf("container SBOM generation failed: %v", err)
+			}
+		}
 	default:
-		if err := runHelmExecuteDefault(config, helmExecutor, commonPipelineEnvironment); err != nil {
+		if err := runHelmExecuteDefault(config, helmExecutor, commonPipelineEnvironment, execRunner, fileUtils, httpClient); err != nil {
 			return err
 		}
 	}
@@ -126,7 +149,7 @@ func runHelmExecute(config helmExecuteOptions, helmExecutor kubernetes.HelmExecu
 	return nil
 }
 
-func runHelmExecuteDefault(config helmExecuteOptions, helmExecutor kubernetes.HelmExecutor, commonPipelineEnvironment *helmExecuteCommonPipelineEnvironment) error {
+func runHelmExecuteDefault(config helmExecuteOptions, helmExecutor kubernetes.HelmExecutor, commonPipelineEnvironment *helmExecuteCommonPipelineEnvironment, execRunner command.ExecRunner, fileUtils piperutils.FileUtils, httpClient piperhttp.Sender) error {
 	if len(config.Dependency) > 0 {
 		if err := helmExecutor.RunHelmDependency(); err != nil {
 			return fmt.Errorf("failed to execute helm dependency: %v", err)
@@ -143,6 +166,91 @@ func runHelmExecuteDefault(config helmExecuteOptions, helmExecutor kubernetes.He
 			return fmt.Errorf("failed to execute helm publish: %v", err)
 		}
 		commonPipelineEnvironment.custom.helmChartURL = targetURL
+		if config.CreateBOM {
+			if err := generateContainerSBOMs(config, commonPipelineEnvironment, execRunner, fileUtils, httpClient); err != nil {
+				log.Entry().Warnf("container SBOM generation failed: %v", err)
+			}
+		}
+	}
+
+	return nil
+}
+
+// generateContainerSBOMs generates a CycloneDX SBOM (bom-docker-<N>.xml) for
+// each container image referenced by the chart, using Syft. Images are taken
+// from the containerImageNameTags CPE list; the registry is derived from each
+// full image reference.
+func generateContainerSBOMs(config helmExecuteOptions, commonPipelineEnvironment *helmExecuteCommonPipelineEnvironment, execRunner command.ExecRunner, fileUtils piperutils.FileUtils, httpClient piperhttp.Sender) error {
+	if len(config.ContainerImageNameTags) == 0 {
+		log.Entry().Info("helmExecute SBOM: no container images available, skipping syft scan")
+		return nil
+	}
+
+	registryURL, err := docker.ContainerRegistryFromImage(config.ContainerImageNameTags[0])
+	if err != nil {
+		log.Entry().Infof("helmExecute SBOM: failed to derive registry from image %q: %v", config.ContainerImageNameTags[0], err)
+		return fmt.Errorf("failed to derive registry from image %q: %w", config.ContainerImageNameTags[0], err)
+	}
+
+	images := make([]string, 0, len(config.ContainerImageNameTags))
+	for _, image := range config.ContainerImageNameTags {
+		nameTag, err := docker.ContainerImageNameTagFromImage(image)
+		if err != nil {
+			log.Entry().Infof("helmExecute SBOM: failed to parse image %q: %v", image, err)
+			return fmt.Errorf("failed to parse image %q: %w", image, err)
+		}
+		images = append(images, nameTag)
+	}
+
+	if err := syft.GenerateSBOM(config.SyftDownloadURL, helmDockerConfigDir, execRunner, fileUtils, httpClient, registryURL, images); err != nil {
+		return err
+	}
+
+	// Syft omits the PURL for the root/parent component of an image BOM
+	// (anchore/syft#1408); without it the BOM fails CycloneDX validation with
+	// "Purl is missing for the root component!". Inject a clean docker PURL.
+	return injectContainerBOMPurls()
+}
+
+// injectContainerBOMPurls sets a clean, registry-free docker PURL on the root
+// component of every bom-docker-*.xml produced by Syft. Syft does not emit a
+// PURL for the parent component (anchore/syft#1408), which makes the BOM fail
+// CycloneDX validation. Best-effort: individual failures are logged, not fatal.
+func injectContainerBOMPurls() error {
+	files, err := filepath.Glob("bom-docker-*.xml")
+	if err != nil || len(files) == 0 {
+		log.Entry().Debug("helmExecute SBOM: no bom-docker-*.xml files to update with a root PURL")
+		return nil
+	}
+
+	for _, file := range files {
+		component := piperutils.GetComponent(file)
+		if component.Name == "" {
+			log.Entry().Warnf("helmExecute SBOM: unable to read root component from %s, skipping PURL injection", file)
+			continue
+		}
+
+		// Build a docker PURL, then strip the registry (host:port) so the final
+		// PURL is registry-free, e.g. pkg:docker/nginx@1.25 — mirrors kaniko.
+		constructedPurl, err := purl.RefToPURL("docker", fmt.Sprintf("%s:%s", component.Name, component.Version), nil)
+		if err != nil {
+			log.Entry().Warnf("helmExecute SBOM: unable to create purl for %s: %v", file, err)
+			continue
+		}
+		_, name, version, err := parsePurl(constructedPurl)
+		if err != nil {
+			log.Entry().Warnf("helmExecute SBOM: unable to parse purl for %s: %v", file, err)
+			continue
+		}
+		constructedPurl, err = purl.RefToPURL("docker", fmt.Sprintf("%s:%s", name, version), nil)
+		if err != nil {
+			log.Entry().Warnf("helmExecute SBOM: unable to create registry-free purl for %s: %v", file, err)
+			continue
+		}
+
+		if err := piperutils.UpdatePurl(file, constructedPurl); err != nil {
+			log.Entry().Warnf("helmExecute SBOM: unable to update root purl in %s: %v", file, err)
+		}
 	}
 
 	return nil
