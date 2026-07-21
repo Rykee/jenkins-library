@@ -309,6 +309,73 @@ func TestRunHelmPush(t *testing.T) {
 	}
 }
 
+func TestRunHelmPushSBOM(t *testing.T) {
+	// SBOM behaviour of the explicit "publish" command path in runHelmExecute.
+	testTable := []struct {
+		name       string
+		createBOM  bool
+		expectSyft bool
+		expectPurl bool
+	}{
+		{
+			name:       "createBOM disabled - no syft",
+			createBOM:  false,
+			expectSyft: false,
+			expectPurl: false,
+		},
+		{
+			name:       "createBOM enabled - syft + root purl injected",
+			createBOM:  true,
+			expectSyft: true,
+			expectPurl: true,
+		},
+	}
+
+	for _, testCase := range testTable {
+		t.Run(testCase.name, func(t *testing.T) {
+			// Arrange
+			utils := newHelmMockUtilsBundle()
+			execRunner := &mock.ExecMockRunner{}
+			client := setupSyftDownloadMock(t)
+
+			cpe := helmExecuteCommonPipelineEnvironment{}
+			config := helmExecuteOptions{
+				HelmCommand:            "publish",
+				CreateBOM:              testCase.createBOM,
+				SyftDownloadURL:        "http://test-syft-url.io",
+				ContainerImageNameTags: []string{"registry.example.com/foo:1.0.0"},
+			}
+			helmExecute := &mocks.HelmExecutor{}
+			helmExecute.On("RunHelmPublish").Return("https://my.target.repository/foo-1.0.0.tgz", nil)
+			// helm template yields no images → SBOM falls back to the CPE list.
+			helmExecute.On("RunHelmTemplate").Return([]byte(nil), nil)
+
+			// The fake syft binary does not write a BOM, so pre-create the
+			// bom-docker-0.xml (root component without a PURL) syft would produce.
+			require.NoError(t, os.WriteFile("bom-docker-0.xml", []byte(bomWithoutRootPurl), 0o644))
+			defer os.Remove("bom-docker-0.xml")
+
+			// Act
+			err := runHelmExecute(config, helmExecute, utils, &cpe, execRunner, &mock.FilesMock{}, client)
+
+			// Assert
+			assert.NoError(t, err)
+			assert.Equal(t, testCase.expectSyft, syftScanInvoked(execRunner),
+				"syft scan invocation must match createBOM=%v", testCase.createBOM)
+
+			updated, err := os.ReadFile("bom-docker-0.xml")
+			require.NoError(t, err)
+			if testCase.expectPurl {
+				assert.Contains(t, string(updated), "<purl>pkg:docker/nginx@1.25</purl>",
+					"root PURL must be injected when createBOM=true")
+			} else {
+				assert.NotContains(t, string(updated), "<purl>",
+					"no PURL must be injected when createBOM=false")
+			}
+		})
+	}
+}
+
 func TestRunHelmDefaultCommand(t *testing.T) {
 	t.Parallel()
 
@@ -415,6 +482,74 @@ func TestRunHelmDefaultCommand(t *testing.T) {
 
 }
 
+func TestRunHelmDefaultCommandSBOM(t *testing.T) {
+	// SBOM behaviour of the default flow (helmCommand='' + publish=true) in
+	// runHelmExecuteDefault.
+	testTable := []struct {
+		name       string
+		createBOM  bool
+		expectSyft bool
+		expectPurl bool
+	}{
+		{
+			name:       "createBOM disabled - no syft",
+			createBOM:  false,
+			expectSyft: false,
+			expectPurl: false,
+		},
+		{
+			name:       "createBOM enabled - syft + root purl injected",
+			createBOM:  true,
+			expectSyft: true,
+			expectPurl: true,
+		},
+	}
+
+	for _, testCase := range testTable {
+		t.Run(testCase.name, func(t *testing.T) {
+			// Arrange
+			utils := newHelmMockUtilsBundle()
+			execRunner := &mock.ExecMockRunner{}
+			client := setupSyftDownloadMock(t)
+
+			cpe := helmExecuteCommonPipelineEnvironment{}
+			config := helmExecuteOptions{
+				HelmCommand:            "",
+				Publish:                true,
+				CreateBOM:              testCase.createBOM,
+				SyftDownloadURL:        "http://test-syft-url.io",
+				ContainerImageNameTags: []string{"registry.example.com/foo:1.0.0"},
+			}
+			helmExecute := &mocks.HelmExecutor{}
+			helmExecute.On("RunHelmLint").Return(nil)
+			helmExecute.On("RunHelmPublish").Return("https://my.target.repository/foo-1.0.0.tgz", nil)
+			// helm template yields no images → SBOM falls back to the CPE list.
+			helmExecute.On("RunHelmTemplate").Return([]byte(nil), nil)
+
+			require.NoError(t, os.WriteFile("bom-docker-0.xml", []byte(bomWithoutRootPurl), 0o644))
+			defer os.Remove("bom-docker-0.xml")
+
+			// Act
+			err := runHelmExecute(config, helmExecute, utils, &cpe, execRunner, &mock.FilesMock{}, client)
+
+			// Assert
+			assert.NoError(t, err)
+			assert.Equal(t, testCase.expectSyft, syftScanInvoked(execRunner),
+				"syft scan invocation must match createBOM=%v", testCase.createBOM)
+
+			updated, err := os.ReadFile("bom-docker-0.xml")
+			require.NoError(t, err)
+			if testCase.expectPurl {
+				assert.Contains(t, string(updated), "<purl>pkg:docker/nginx@1.25</purl>",
+					"root PURL must be injected when createBOM=true")
+			} else {
+				assert.NotContains(t, string(updated), "<purl>",
+					"no PURL must be injected when createBOM=false")
+			}
+		})
+	}
+}
+
 // bomWithoutRootPurl is a minimal image BOM as syft emits it: the root/parent
 // component carries a registry-qualified name (with a host:port, the case that
 // reproduces the real validator failure) and NO <purl> (anchore/syft#1408).
@@ -465,137 +600,6 @@ const bomWrongRootElement = `<notbom xmlns="http://cyclonedx.org/schema/bom/1.4"
 		</component>
 	</metadata>
 </notbom>`
-
-func TestRunHelmPushSBOM(t *testing.T) {
-	// SBOM behaviour of the explicit "publish" command path in runHelmExecute.
-	testTable := []struct {
-		name       string
-		createBOM  bool
-		expectSyft bool
-		expectPurl bool
-	}{
-		{
-			name:       "createBOM disabled - no syft",
-			createBOM:  false,
-			expectSyft: false,
-			expectPurl: false,
-		},
-		{
-			name:       "createBOM enabled - syft + root purl injected",
-			createBOM:  true,
-			expectSyft: true,
-			expectPurl: true,
-		},
-	}
-
-	for _, testCase := range testTable {
-		t.Run(testCase.name, func(t *testing.T) {
-			// Arrange
-			utils := newHelmMockUtilsBundle()
-			execRunner := &mock.ExecMockRunner{}
-			client := setupSyftDownloadMock(t)
-
-			cpe := helmExecuteCommonPipelineEnvironment{}
-			config := helmExecuteOptions{
-				HelmCommand:            "publish",
-				CreateBOM:              testCase.createBOM,
-				SyftDownloadURL:        "http://test-syft-url.io",
-				ContainerImageNameTags: []string{"registry.example.com/foo:1.0.0"},
-			}
-			helmExecute := &mocks.HelmExecutor{}
-			helmExecute.On("RunHelmPublish").Return("https://my.target.repository/foo-1.0.0.tgz", nil)
-
-			// The fake syft binary does not write a BOM, so pre-create the
-			// bom-docker-0.xml (root component without a PURL) syft would produce.
-			require.NoError(t, os.WriteFile("bom-docker-0.xml", []byte(bomWithoutRootPurl), 0o644))
-			defer os.Remove("bom-docker-0.xml")
-
-			// Act
-			err := runHelmExecute(config, helmExecute, utils, &cpe, execRunner, &mock.FilesMock{}, client)
-
-			// Assert
-			assert.NoError(t, err)
-			assert.Equal(t, testCase.expectSyft, syftScanInvoked(execRunner),
-				"syft scan invocation must match createBOM=%v", testCase.createBOM)
-
-			updated, err := os.ReadFile("bom-docker-0.xml")
-			require.NoError(t, err)
-			if testCase.expectPurl {
-				assert.Contains(t, string(updated), "<purl>pkg:docker/nginx@1.25</purl>",
-					"root PURL must be injected when createBOM=true")
-			} else {
-				assert.NotContains(t, string(updated), "<purl>",
-					"no PURL must be injected when createBOM=false")
-			}
-		})
-	}
-}
-
-func TestRunHelmDefaultCommandSBOM(t *testing.T) {
-	// SBOM behaviour of the default flow (helmCommand='' + publish=true) in
-	// runHelmExecuteDefault.
-	testTable := []struct {
-		name       string
-		createBOM  bool
-		expectSyft bool
-		expectPurl bool
-	}{
-		{
-			name:       "createBOM disabled - no syft",
-			createBOM:  false,
-			expectSyft: false,
-			expectPurl: false,
-		},
-		{
-			name:       "createBOM enabled - syft + root purl injected",
-			createBOM:  true,
-			expectSyft: true,
-			expectPurl: true,
-		},
-	}
-
-	for _, testCase := range testTable {
-		t.Run(testCase.name, func(t *testing.T) {
-			// Arrange
-			utils := newHelmMockUtilsBundle()
-			execRunner := &mock.ExecMockRunner{}
-			client := setupSyftDownloadMock(t)
-
-			cpe := helmExecuteCommonPipelineEnvironment{}
-			config := helmExecuteOptions{
-				HelmCommand:            "",
-				Publish:                true,
-				CreateBOM:              testCase.createBOM,
-				SyftDownloadURL:        "http://test-syft-url.io",
-				ContainerImageNameTags: []string{"registry.example.com/foo:1.0.0"},
-			}
-			helmExecute := &mocks.HelmExecutor{}
-			helmExecute.On("RunHelmLint").Return(nil)
-			helmExecute.On("RunHelmPublish").Return("https://my.target.repository/foo-1.0.0.tgz", nil)
-
-			require.NoError(t, os.WriteFile("bom-docker-0.xml", []byte(bomWithoutRootPurl), 0o644))
-			defer os.Remove("bom-docker-0.xml")
-
-			// Act
-			err := runHelmExecute(config, helmExecute, utils, &cpe, execRunner, &mock.FilesMock{}, client)
-
-			// Assert
-			assert.NoError(t, err)
-			assert.Equal(t, testCase.expectSyft, syftScanInvoked(execRunner),
-				"syft scan invocation must match createBOM=%v", testCase.createBOM)
-
-			updated, err := os.ReadFile("bom-docker-0.xml")
-			require.NoError(t, err)
-			if testCase.expectPurl {
-				assert.Contains(t, string(updated), "<purl>pkg:docker/nginx@1.25</purl>",
-					"root PURL must be injected when createBOM=true")
-			} else {
-				assert.NotContains(t, string(updated), "<purl>",
-					"no PURL must be injected when createBOM=false")
-			}
-		})
-	}
-}
 
 func TestRunHelmInjectContainerBOMPurls(t *testing.T) {
 	t.Run("injects a clean registry-free docker purl into the root component", func(t *testing.T) {
@@ -711,6 +715,15 @@ func syftScanCalls(execRunner *mock.ExecMockRunner) []mock.ExecCall {
 }
 
 func TestRunHelmGenerateContainerSBOMs(t *testing.T) {
+	// cpeFallbackExecutor returns a HelmExecutor whose `helm template` yields no
+	// images, so generateContainerSBOMs falls back to the CPE image list. These
+	// sub-cases exercise the CPE-list path.
+	cpeFallbackExecutor := func() *mocks.HelmExecutor {
+		m := &mocks.HelmExecutor{}
+		m.On("RunHelmTemplate").Return([]byte(nil), nil)
+		return m
+	}
+
 	t.Run("empty image list - no syft scan, no error", func(t *testing.T) {
 		execRunner := &mock.ExecMockRunner{}
 		config := helmExecuteOptions{
@@ -719,7 +732,7 @@ func TestRunHelmGenerateContainerSBOMs(t *testing.T) {
 			ContainerImageNameTags: nil,
 		}
 
-		err := generateContainerSBOMs(config, &helmExecuteCommonPipelineEnvironment{}, execRunner, &mock.FilesMock{}, &mock.HttpClientMock{})
+		err := generateContainerSBOMs(config, cpeFallbackExecutor(), &helmExecuteCommonPipelineEnvironment{}, execRunner, &mock.FilesMock{}, &mock.HttpClientMock{})
 
 		assert.NoError(t, err)
 		assert.False(t, syftScanInvoked(execRunner), "syft must not run when there are no images")
@@ -735,7 +748,7 @@ func TestRunHelmGenerateContainerSBOMs(t *testing.T) {
 		}
 		defer os.Remove("bom-docker-0.xml")
 
-		err := generateContainerSBOMs(config, &helmExecuteCommonPipelineEnvironment{}, execRunner, &mock.FilesMock{}, client)
+		err := generateContainerSBOMs(config, cpeFallbackExecutor(), &helmExecuteCommonPipelineEnvironment{}, execRunner, &mock.FilesMock{}, client)
 
 		assert.NoError(t, err)
 		scanCalls := syftScanCalls(execRunner)
@@ -759,7 +772,7 @@ func TestRunHelmGenerateContainerSBOMs(t *testing.T) {
 		defer os.Remove("bom-docker-0.xml")
 		defer os.Remove("bom-docker-1.xml")
 
-		err := generateContainerSBOMs(config, &helmExecuteCommonPipelineEnvironment{}, execRunner, &mock.FilesMock{}, client)
+		err := generateContainerSBOMs(config, cpeFallbackExecutor(), &helmExecuteCommonPipelineEnvironment{}, execRunner, &mock.FilesMock{}, client)
 
 		assert.NoError(t, err)
 		scanCalls := syftScanCalls(execRunner)
@@ -781,7 +794,7 @@ func TestRunHelmGenerateContainerSBOMs(t *testing.T) {
 			ContainerImageNameTags: []string{"registry.example.com/foo:1.0.0"},
 		}
 
-		err := generateContainerSBOMs(config, &helmExecuteCommonPipelineEnvironment{}, execRunner, &mock.FilesMock{}, client)
+		err := generateContainerSBOMs(config, cpeFallbackExecutor(), &helmExecuteCommonPipelineEnvironment{}, execRunner, &mock.FilesMock{}, client)
 
 		require.Error(t, err, "a failing syft scan must surface as an error")
 		assert.Contains(t, err.Error(), "syft boom", "the underlying syft error must be propagated")
@@ -795,7 +808,7 @@ func TestRunHelmGenerateContainerSBOMs(t *testing.T) {
 			ContainerImageNameTags: []string{"bad name"},
 		}
 
-		err := generateContainerSBOMs(config, &helmExecuteCommonPipelineEnvironment{}, execRunner, &mock.FilesMock{}, &mock.HttpClientMock{})
+		err := generateContainerSBOMs(config, cpeFallbackExecutor(), &helmExecuteCommonPipelineEnvironment{}, execRunner, &mock.FilesMock{}, &mock.HttpClientMock{})
 
 		require.Error(t, err, "an unparseable image reference must surface as an error")
 		assert.Contains(t, err.Error(), "failed to derive registry from image",
@@ -816,13 +829,173 @@ func TestRunHelmGenerateContainerSBOMs(t *testing.T) {
 			},
 		}
 
-		err := generateContainerSBOMs(config, &helmExecuteCommonPipelineEnvironment{}, execRunner, &mock.FilesMock{}, &mock.HttpClientMock{})
+		err := generateContainerSBOMs(config, cpeFallbackExecutor(), &helmExecuteCommonPipelineEnvironment{}, execRunner, &mock.FilesMock{}, &mock.HttpClientMock{})
 
 		require.Error(t, err, "an unparseable later image must surface as an error")
 		assert.Contains(t, err.Error(), "failed to parse image",
 			"the error must come from the image name/tag parsing step")
 		assert.False(t, syftScanInvoked(execRunner), "syft must not run when an image cannot be parsed")
 	})
+
+	t.Run("helm template error falls back to the CPE image list", func(t *testing.T) {
+		execRunner := &mock.ExecMockRunner{}
+		client := setupSyftDownloadMock(t)
+		helmExecute := &mocks.HelmExecutor{}
+		helmExecute.On("RunHelmTemplate").Return([]byte(nil), fmt.Errorf("template boom"))
+		config := helmExecuteOptions{
+			CreateBOM:              true,
+			SyftDownloadURL:        "http://test-syft-url.io",
+			ContainerImageNameTags: []string{"registry.example.com/fallback:1.0.0"},
+		}
+		defer os.Remove("bom-docker-0.xml")
+
+		err := generateContainerSBOMs(config, helmExecute, &helmExecuteCommonPipelineEnvironment{}, execRunner, &mock.FilesMock{}, client)
+
+		assert.NoError(t, err, "a helm template failure must not fail SBOM generation")
+		scanCalls := syftScanCalls(execRunner)
+		require.Len(t, scanCalls, 1, "the CPE fallback image must still be scanned")
+		assert.Contains(t, scanCalls[0].Params, "registry:registry.example.com/fallback:1.0.0",
+			"syft must scan the CPE image when helm template fails")
+	})
+
+	t.Run("templated images take precedence over a non-empty CPE list", func(t *testing.T) {
+		execRunner := &mock.ExecMockRunner{}
+		client := setupSyftDownloadMock(t)
+		renderedManifests := "apiVersion: apps/v1\nkind: Deployment\nspec:\n  template:\n    spec:\n      containers:\n        - image: registry.example.com/chart-app:9.9.9\n"
+		helmExecute := &mocks.HelmExecutor{}
+		helmExecute.On("RunHelmTemplate").Return([]byte(renderedManifests), nil)
+		config := helmExecuteOptions{
+			CreateBOM:              true,
+			SyftDownloadURL:        "http://test-syft-url.io",
+			ContainerImageNameTags: []string{"registry.example.com/stale:0.0.0"},
+		}
+		defer os.Remove("bom-docker-0.xml")
+
+		err := generateContainerSBOMs(config, helmExecute, &helmExecuteCommonPipelineEnvironment{}, execRunner, &mock.FilesMock{}, client)
+
+		assert.NoError(t, err)
+		scanCalls := syftScanCalls(execRunner)
+		require.Len(t, scanCalls, 1, "one syft scan for the single templated image")
+		assert.Contains(t, scanCalls[0].Params, "registry:registry.example.com/chart-app:9.9.9",
+			"syft must scan the image discovered via helm template")
+		for _, call := range scanCalls {
+			assert.NotContains(t, call.Params, "registry:registry.example.com/stale:0.0.0",
+				"the stale CPE image must not be scanned when templated images are available")
+		}
+	})
+}
+
+func TestRunHelmSBOMDiscoverImages(t *testing.T) {
+	const validManifest = "apiVersion: apps/v1\nkind: Deployment\nspec:\n  template:\n    spec:\n      containers:\n        - image: registry.example.com/chart-app:9.9.9\n"
+
+	tests := []struct {
+		name           string
+		templateReturn []byte
+		templateErr    error
+		cpeImages      []string
+		expected       []string
+	}{
+		{
+			name:        "helm template fails - falls back to CPE list",
+			templateErr: fmt.Errorf("template boom"),
+			cpeImages:   []string{"registry.example.com/cpe:1.0.0"},
+			expected:    []string{"registry.example.com/cpe:1.0.0"},
+		},
+		{
+			name:           "manifest parsing fails - falls back to CPE list",
+			templateReturn: []byte("foo: [unclosed"),
+			cpeImages:      []string{"registry.example.com/cpe:1.0.0"},
+			expected:       []string{"registry.example.com/cpe:1.0.0"},
+		},
+		{
+			name:           "no images rendered - falls back to CPE list",
+			templateReturn: []byte("apiVersion: v1\nkind: ConfigMap\ndata:\n  key: value\n"),
+			cpeImages:      []string{"registry.example.com/cpe:1.0.0"},
+			expected:       []string{"registry.example.com/cpe:1.0.0"},
+		},
+		{
+			name:           "templated images are returned",
+			templateReturn: []byte(validManifest),
+			cpeImages:      nil,
+			expected:       []string{"registry.example.com/chart-app:9.9.9"},
+		},
+		{
+			name:           "templated images take precedence over a non-empty CPE list",
+			templateReturn: []byte(validManifest),
+			cpeImages:      []string{"registry.example.com/stale:0.0.0"},
+			expected:       []string{"registry.example.com/chart-app:9.9.9"},
+		},
+		{
+			name:        "fallback with an empty CPE list yields no images",
+			templateErr: fmt.Errorf("template boom"),
+			cpeImages:   nil,
+			expected:    nil,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			helmExecute := &mocks.HelmExecutor{}
+			helmExecute.On("RunHelmTemplate").Return(test.templateReturn, test.templateErr)
+			config := helmExecuteOptions{ContainerImageNameTags: test.cpeImages}
+
+			images := discoverImages(config, helmExecute)
+
+			assert.Equal(t, test.expected, images)
+		})
+	}
+}
+
+func TestRunHelmSBOMFailureIsBestEffort(t *testing.T) {
+	// SBOM generation is best-effort: a failure inside generateContainerSBOMs
+	// (here, an unparseable image that fails registry derivation) must be logged
+	// and swallowed — the publish step itself must still succeed. Covers the
+	// `if err := generateContainerSBOMs(...); err != nil` guards in both the
+	// explicit "publish" command path and the default (publish=true) flow.
+	tests := []struct {
+		name   string
+		config helmExecuteOptions
+	}{
+		{
+			name: "explicit publish command path",
+			config: helmExecuteOptions{
+				HelmCommand:            "publish",
+				CreateBOM:              true,
+				SyftDownloadURL:        "http://test-syft-url.io",
+				ContainerImageNameTags: []string{"bad name"},
+			},
+		},
+		{
+			name: "default flow with publish=true",
+			config: helmExecuteOptions{
+				HelmCommand:            "",
+				Publish:                true,
+				CreateBOM:              true,
+				SyftDownloadURL:        "http://test-syft-url.io",
+				ContainerImageNameTags: []string{"bad name"},
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			utils := newHelmMockUtilsBundle()
+			execRunner := &mock.ExecMockRunner{}
+			cpe := helmExecuteCommonPipelineEnvironment{}
+			helmExecute := &mocks.HelmExecutor{}
+			helmExecute.On("RunHelmLint").Return(nil)
+			helmExecute.On("RunHelmPublish").Return("https://my.target.repository/foo-1.0.0.tgz", nil)
+			// helm template yields no images → SBOM falls back to the (bad) CPE list.
+			helmExecute.On("RunHelmTemplate").Return([]byte(nil), nil)
+
+			err := runHelmExecute(test.config, helmExecute, utils, &cpe, execRunner, &mock.FilesMock{}, &mock.HttpClientMock{})
+
+			assert.NoError(t, err, "SBOM generation failure must not fail the publish step")
+			assert.False(t, syftScanInvoked(execRunner), "syft must not run when the registry cannot be derived")
+			assert.Equal(t, "https://my.target.repository/foo-1.0.0.tgz", cpe.custom.helmChartURL,
+				"the chart must still be published despite the SBOM failure")
+		})
+	}
 }
 
 func TestParseAndRenderCPETemplate(t *testing.T) {

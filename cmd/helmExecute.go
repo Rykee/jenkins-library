@@ -136,7 +136,7 @@ func runHelmExecute(config helmExecuteOptions, helmExecutor kubernetes.HelmExecu
 		}
 		commonPipelineEnvironment.custom.helmChartURL = targetURL
 		if config.CreateBOM {
-			if err := generateContainerSBOMs(config, commonPipelineEnvironment, execRunner, fileUtils, httpClient); err != nil {
+			if err := generateContainerSBOMs(config, helmExecutor, commonPipelineEnvironment, execRunner, fileUtils, httpClient); err != nil {
 				log.Entry().Warnf("container SBOM generation failed: %v", err)
 			}
 		}
@@ -167,7 +167,7 @@ func runHelmExecuteDefault(config helmExecuteOptions, helmExecutor kubernetes.He
 		}
 		commonPipelineEnvironment.custom.helmChartURL = targetURL
 		if config.CreateBOM {
-			if err := generateContainerSBOMs(config, commonPipelineEnvironment, execRunner, fileUtils, httpClient); err != nil {
+			if err := generateContainerSBOMs(config, helmExecutor, commonPipelineEnvironment, execRunner, fileUtils, httpClient); err != nil {
 				log.Entry().Warnf("container SBOM generation failed: %v", err)
 			}
 		}
@@ -177,23 +177,25 @@ func runHelmExecuteDefault(config helmExecuteOptions, helmExecutor kubernetes.He
 }
 
 // generateContainerSBOMs generates a CycloneDX SBOM (bom-docker-<N>.xml) for
-// each container image referenced by the chart, using Syft. Images are taken
-// from the containerImageNameTags CPE list; the registry is derived from each
-// full image reference.
-func generateContainerSBOMs(config helmExecuteOptions, commonPipelineEnvironment *helmExecuteCommonPipelineEnvironment, execRunner command.ExecRunner, fileUtils piperutils.FileUtils, httpClient piperhttp.Sender) error {
-	if len(config.ContainerImageNameTags) == 0 {
+// each container image referenced by the chart, using Syft. Images are
+// discovered from the rendered chart (`helm template`) and fall back to the
+// containerImageNameTags CPE list; the registry is derived from each full
+// image reference.
+func generateContainerSBOMs(config helmExecuteOptions, helmExecutor kubernetes.HelmExecutor, commonPipelineEnvironment *helmExecuteCommonPipelineEnvironment, execRunner command.ExecRunner, fileUtils piperutils.FileUtils, httpClient piperhttp.Sender) error {
+	imageNameTags := discoverImages(config, helmExecutor)
+	if len(imageNameTags) == 0 {
 		log.Entry().Info("helmExecute SBOM: no container images available, skipping syft scan")
 		return nil
 	}
 
-	registryURL, err := docker.ContainerRegistryFromImage(config.ContainerImageNameTags[0])
+	registryURL, err := docker.ContainerRegistryFromImage(imageNameTags[0])
 	if err != nil {
-		log.Entry().Infof("helmExecute SBOM: failed to derive registry from image %q: %v", config.ContainerImageNameTags[0], err)
-		return fmt.Errorf("failed to derive registry from image %q: %w", config.ContainerImageNameTags[0], err)
+		log.Entry().Infof("helmExecute SBOM: failed to derive registry from image %q: %v", imageNameTags[0], err)
+		return fmt.Errorf("failed to derive registry from image %q: %w", imageNameTags[0], err)
 	}
 
-	images := make([]string, 0, len(config.ContainerImageNameTags))
-	for _, image := range config.ContainerImageNameTags {
+	images := make([]string, 0, len(imageNameTags))
+	for _, image := range imageNameTags {
 		nameTag, err := docker.ContainerImageNameTagFromImage(image)
 		if err != nil {
 			log.Entry().Infof("helmExecute SBOM: failed to parse image %q: %v", image, err)
@@ -210,6 +212,28 @@ func generateContainerSBOMs(config helmExecuteOptions, commonPipelineEnvironment
 	// (anchore/syft#1408); without it the BOM fails CycloneDX validation with
 	// "Purl is missing for the root component!". Inject a clean docker PURL.
 	return injectContainerBOMPurls()
+}
+
+// discoverImages returns the container images referenced by the chart. It
+// prefers images rendered by `helm template`; if templating fails or yields no
+// images, it falls back to the containerImageNameTags CPE list.
+func discoverImages(config helmExecuteOptions, helmExecutor kubernetes.HelmExecutor) []string {
+	manifests, err := helmExecutor.RunHelmTemplate()
+	if err != nil {
+		log.Entry().Warnf("helmExecute SBOM: helm template failed, falling back to CPE image list: %v", err)
+		return config.ContainerImageNameTags
+	}
+
+	images, err := kubernetes.ExtractImagesFromManifests(manifests)
+	if err != nil {
+		log.Entry().Warnf("helmExecute SBOM: failed to parse rendered manifests, falling back to CPE image list: %v", err)
+		return config.ContainerImageNameTags
+	}
+
+	if len(images) == 0 {
+		return config.ContainerImageNameTags
+	}
+	return images
 }
 
 // injectContainerBOMPurls sets a clean, registry-free docker PURL on the root
