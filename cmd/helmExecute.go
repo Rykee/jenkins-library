@@ -8,6 +8,7 @@ import (
 
 	"github.com/SAP/jenkins-library/pkg/command"
 	"github.com/SAP/jenkins-library/pkg/docker"
+	"github.com/SAP/jenkins-library/pkg/helm"
 	piperhttp "github.com/SAP/jenkins-library/pkg/http"
 	"github.com/SAP/jenkins-library/pkg/kubernetes"
 	"github.com/SAP/jenkins-library/pkg/log"
@@ -136,9 +137,7 @@ func runHelmExecute(config helmExecuteOptions, helmExecutor kubernetes.HelmExecu
 		}
 		commonPipelineEnvironment.custom.helmChartURL = targetURL
 		if config.CreateBOM {
-			if err := generateContainerSBOMs(config, helmExecutor, commonPipelineEnvironment, execRunner, fileUtils, httpClient); err != nil {
-				log.Entry().Warnf("container SBOM generation failed: %v", err)
-			}
+			generateSBOMs(config, helmExecutor, execRunner, fileUtils, httpClient)
 		}
 	default:
 		if err := runHelmExecuteDefault(config, helmExecutor, commonPipelineEnvironment, execRunner, fileUtils, httpClient); err != nil {
@@ -167,22 +166,35 @@ func runHelmExecuteDefault(config helmExecuteOptions, helmExecutor kubernetes.He
 		}
 		commonPipelineEnvironment.custom.helmChartURL = targetURL
 		if config.CreateBOM {
-			if err := generateContainerSBOMs(config, helmExecutor, commonPipelineEnvironment, execRunner, fileUtils, httpClient); err != nil {
-				log.Entry().Warnf("container SBOM generation failed: %v", err)
-			}
+			generateSBOMs(config, helmExecutor, execRunner, fileUtils, httpClient)
 		}
 	}
 
 	return nil
 }
 
+// generateSBOMs produces both SBOMs for the published chart, sharing a single
+// discovered image set so the chart BOM and the container BOMs describe the
+// same images. Both are best-effort: a failure is logged but never fails the
+// step.
+func generateSBOMs(config helmExecuteOptions, helmExecutor kubernetes.HelmExecutor, execRunner command.ExecRunner, fileUtils piperutils.FileUtils, httpClient piperhttp.Sender) {
+	images := discoverImages(config, helmExecutor)
+
+	if err := generateContainerSBOMs(config, images, execRunner, fileUtils, httpClient); err != nil {
+		log.Entry().Warnf("container SBOM generation failed: %v", err)
+	}
+
+	if err := helm.GenerateChartSBOM(config.ChartPath, "bom-helm.xml", images, fileUtils); err != nil {
+		log.Entry().Warnf("chart SBOM generation failed: %v", err)
+	} else {
+		log.Entry().Infof("helmExecute SBOM: generated chart SBOM bom-helm.xml for %s", config.ChartPath)
+	}
+}
+
 // generateContainerSBOMs generates a CycloneDX SBOM (bom-docker-<N>.xml) for
-// each container image referenced by the chart, using Syft. Images are
-// discovered from the rendered chart (`helm template`) and fall back to the
-// containerImageNameTags CPE list; the registry is derived from each full
-// image reference.
-func generateContainerSBOMs(config helmExecuteOptions, helmExecutor kubernetes.HelmExecutor, commonPipelineEnvironment *helmExecuteCommonPipelineEnvironment, execRunner command.ExecRunner, fileUtils piperutils.FileUtils, httpClient piperhttp.Sender) error {
-	imageNameTags := discoverImages(config, helmExecutor)
+// each of the given container images, using Syft. The registry is derived from
+// each full image reference.
+func generateContainerSBOMs(config helmExecuteOptions, imageNameTags []string, execRunner command.ExecRunner, fileUtils piperutils.FileUtils, httpClient piperhttp.Sender) error {
 	if len(imageNameTags) == 0 {
 		log.Entry().Info("helmExecute SBOM: no container images available, skipping syft scan")
 		return nil
