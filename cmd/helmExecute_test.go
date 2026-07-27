@@ -4,6 +4,7 @@
 package cmd
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -13,6 +14,7 @@ import (
 
 	"errors"
 
+	"github.com/SAP/jenkins-library/pkg/config"
 	piperhttp "github.com/SAP/jenkins-library/pkg/http"
 	"github.com/SAP/jenkins-library/pkg/kubernetes/mocks"
 	"github.com/SAP/jenkins-library/pkg/mock"
@@ -37,6 +39,15 @@ func newHelmMockUtilsBundle() helmMockUtilsBundle {
 		},
 	}
 	return utils
+}
+
+// TestMain wires configOptions.OpenFile once for the whole package so that
+// GetDockerImageValue (reached via runHelmExecute -> buildsettings) can load
+// step config without panicking. Doing it here — rather than per test — avoids
+// a data race between the parallel TestRunHelm* tests all writing the global.
+func TestMain(m *testing.M) {
+	SetConfigOptions(ConfigCommandOptions{OpenFile: config.OpenPiperFile})
+	os.Exit(m.Run())
 }
 
 func TestRunHelmUpgrade(t *testing.T) {
@@ -966,6 +977,49 @@ func TestRunHelmChartSBOM(t *testing.T) {
 			assert.Contains(t, string(content), "pkg:helm/foo@1.2.3")
 		})
 	}
+}
+
+func TestRunHelmPopulatesBuildSettingsInfo(t *testing.T) {
+	// SLC-29: helmExecute must record build-settings traceability into
+	// commonPipelineEnvironment.custom.buildSettingsInfo (non-empty JSON).
+	t.Run("populates valid JSON on success", func(t *testing.T) {
+		utils := newHelmMockUtilsBundle()
+		cpe := helmExecuteCommonPipelineEnvironment{}
+		cfg := helmExecuteOptions{
+			HelmCommand: "lint",
+			CreateBOM:   true,
+			Publish:     false,
+		}
+		helmExecute := &mocks.HelmExecutor{}
+		helmExecute.On("RunHelmLint").Return(nil)
+
+		err := runHelmExecute(cfg, helmExecute, utils, &cpe, utils.ExecMockRunner, utils.FilesMock, utils.HttpClientMock)
+
+		require.NoError(t, err)
+		require.NotEmpty(t, cpe.custom.buildSettingsInfo, "buildSettingsInfo must be populated")
+		var payload map[string]interface{}
+		assert.NoError(t, json.Unmarshal([]byte(cpe.custom.buildSettingsInfo), &payload),
+			"buildSettingsInfo must be valid JSON")
+	})
+
+	t.Run("build settings failure is best-effort - step still succeeds", func(t *testing.T) {
+		// A malformed inbound BuildSettingsInfo makes CreateBuildSettingsInfo
+		// fail (json.Unmarshal of the existing value). The step must swallow it:
+		// no error returned, and buildSettingsInfo left empty.
+		utils := newHelmMockUtilsBundle()
+		cpe := helmExecuteCommonPipelineEnvironment{}
+		cfg := helmExecuteOptions{
+			HelmCommand:       "lint",
+			BuildSettingsInfo: "{not-valid-json",
+		}
+		helmExecute := &mocks.HelmExecutor{}
+		helmExecute.On("RunHelmLint").Return(nil)
+
+		err := runHelmExecute(cfg, helmExecute, utils, &cpe, utils.ExecMockRunner, utils.FilesMock, utils.HttpClientMock)
+
+		assert.NoError(t, err, "a build-settings failure must not fail the step")
+		assert.Empty(t, cpe.custom.buildSettingsInfo, "buildSettingsInfo must stay empty on failure")
+	})
 }
 
 func TestParseAndRenderCPETemplate(t *testing.T) {

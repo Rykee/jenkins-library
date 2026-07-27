@@ -6,6 +6,7 @@ import (
 	"path"
 	"path/filepath"
 
+	"github.com/SAP/jenkins-library/pkg/buildsettings"
 	"github.com/SAP/jenkins-library/pkg/command"
 	"github.com/SAP/jenkins-library/pkg/docker"
 	"github.com/SAP/jenkins-library/pkg/helm"
@@ -99,6 +100,21 @@ func helmExecute(config helmExecuteOptions, telemetryData *telemetry.CustomData,
 }
 
 func runHelmExecute(config helmExecuteOptions, helmExecutor kubernetes.HelmExecutor, utils fileHandler, commonPipelineEnvironment *helmExecuteCommonPipelineEnvironment, execRunner command.ExecRunner, fileUtils piperutils.FileUtils, httpClient piperhttp.Sender) error {
+	// SLC-29: record build-settings traceability for the step (independent of
+	// the SBOM/publish flow). Best-effort — a failure must not fail the step.
+	dockerImage, _ := GetDockerImageValue("helmExecute")
+	buildSettings := buildsettings.BuildOptions{
+		Publish:           config.Publish,
+		CreateBOM:         config.CreateBOM,
+		BuildSettingsInfo: config.BuildSettingsInfo,
+		DockerImage:       dockerImage,
+	}
+	if info, err := buildsettings.CreateBuildSettingsInfo(&buildSettings, "helmExecute"); err != nil {
+		log.Entry().Warnf("failed to create build settings info: %v", err)
+	} else {
+		commonPipelineEnvironment.custom.buildSettingsInfo = info
+	}
+
 	if config.RenderValuesTemplate {
 		err := parseAndRenderCPETemplate(config, GeneralConfig.EnvRootPath, utils)
 		if err != nil {
